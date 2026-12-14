@@ -1,29 +1,136 @@
-# AI powered code reviews using Gemini CLI
-name: Code Reviews
-run-name: Reviewing ${{ github.actor }}'s code changes  🚀
-#on: [push, workflow_dispatch]
-on: []
-env:
-  GEMINI_API_KEY: '${{ secrets.GEMINI_API_KEY }}'
+name: Antigravity Code Review
+
+on:
+  push:
+    branches:
+      - main
+      - "feature/**"
+      - "bugfix/**"
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+  workflow_dispatch:
+
+permissions: {}
+
 jobs:
-  Gemini-CLI-Code-Reviews:
+  agy-code-review:
     runs-on: ubuntu-latest
+    name: Antigravity Code Review
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    env:
+      AGY_ADC_AUTH: "1"
+      GOOGLE_CLOUD_PROJECT: ${{ secrets.GOOGLE_CLOUD_PROJECT }}
+      GOOGLE_CLOUD_QUOTA_PROJECT: ${{ secrets.GOOGLE_CLOUD_PROJECT }}
+      GOOGLE_CLOUD_LOCATION: ${{ secrets.GOOGLE_CLOUD_LOCATION }}
+
     steps:
-      - name: Check out repository code
-        uses: actions/checkout@v4
-      - name: List files in the repository
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Install Antigravity CLI
         run: |
-          ls ${{ github.workspace }}
+          curl -fsSL https://antigravity.google/cli/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - run: cd ${{ github.workspace }}/menu-service
-      - run: npm install -g @google/gemini-cli
+      - name: Configure Antigravity CLI Settings
+        run: |
+          mkdir -p ~/.gemini/antigravity-cli
+          cat <<EOF > ~/.gemini/antigravity-cli/settings.json
+          {
+            "gcp": {
+              "project": "${{ secrets.GOOGLE_CLOUD_PROJECT }}",
+              "location": "${{ secrets.GOOGLE_CLOUD_LOCATION }}"
+            },
+            "model": "${{ secrets.GEMINI_MODEL }}",
+            "trustedWorkspaces": [
+              "${GITHUB_WORKSPACE}",
+              "${GITHUB_WORKSPACE%/*}"
+            ],
+            "permissions": {
+              "allow": [
+                "read_file(*)",
+                "command(git diff)",
+                "command(git log)",
+                "command(git status)",
+                "command(git show)",
+                "command(git branch)",
+                "command(git rev-parse)",
+                "command(git ls-files)",
+                "command(git diff-tree)",
+                "command(grep)",
+                "command(rg)",
+                "command(find)",
+                "command(ls)",
+                "command(cat)",
+                "command(head)",
+                "command(tail)",
+                "command(wc)"
+              ],
+              "deny": [
+                "write_file(*)",
+                "command(git push)",
+                "command(git commit)",
+                "command(rm)",
+                "command(curl)"
+              ]
+            }
+          }
+          EOF
 
-      - name: Documentation Coverage Review
-        run: echo '## Documentation Coverage Review Results 🚀' >> $GITHUB_STEP_SUMMARY
-      - run: gemini -p 'review menu-service java code and check that all classes are properly documented and provide suggestions on how to improve the documentation in the code and return findings as text in markdown format to the console' >> $GITHUB_STEP_SUMMARY
-        shell: bash
+      - name: Authenticate to Google Cloud using WIF
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GOOGLE_CLOUD_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GOOGLE_CLOUD_SERVICE_ACCOUNT }}
 
-      - name: Test Coverage Review
-        run: echo '## Test Coverage Review Results 🚀' >> $GITHUB_STEP_SUMMARY
-      - run: gemini -p 'review menu-service java code and check that all classes and methods have test coverage and provide suggestions on how to improve the test coverage in the code and return findings as text in markdown format to the console' -y >> $GITHUB_STEP_SUMMARY
-        shell: bash
+      - name: Run Code Review
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            PROMPT="Review the pull request diff against origin/${PR_BASE_REF} (run git diff origin/${PR_BASE_REF}...HEAD and inspect the modified files). Focus specifically on the changes introduced in this PR: identify potential bugs, security issues, edge cases, API/HTTP contract issues, missing documentation, and maintainability improvements. Provide a concise, high-signal code review in Markdown format with actionable suggestions."
+          else
+            PROMPT="Review the recent code changes and modified modules in this repository. Check that classes, functions, and APIs are properly documented, identify potential bugs or maintainability issues, and provide actionable suggestions for improvement in Markdown format."
+          fi
+          agy --mode plan --log-file /tmp/agy.log -p "$PROMPT" > /tmp/review.md
+          if [ ! -s /tmp/review.md ]; then
+            echo "No review output produced. Inspecting CLI log for permission/settings diagnostics:" >&2
+            grep -iE "permission|denied|settings|error|command" /tmp/agy.log | tail -n 60 >&2 || true
+            exit 1
+          fi
+          cat /tmp/review.md | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Post Review Comment on Pull Request
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - /tmp/review.md "$RUN_URL" <<'EOF'
+          import sys
+
+          path, run_url = sys.argv[1], sys.argv[2]
+          max_chars = 65000
+          with open(path, encoding="utf-8", errors="replace") as f:
+              text = f.read()
+          if len(text) > max_chars:
+              note = (
+                  "\n\n---\n"
+                  "_Note: This review exceeded GitHub's comment size limit and was truncated. "
+                  f"See the full report in the [GitHub Actions Job Summary]({run_url})._\n"
+              )
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(text[: max_chars - len(note)] + note)
+          EOF
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file /tmp/review.md
