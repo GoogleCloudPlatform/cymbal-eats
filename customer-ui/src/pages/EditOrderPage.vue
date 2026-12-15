@@ -147,7 +147,7 @@
         zip: zip.value
       })
       if (!orderNumber) throw 'No order number returned from server';
-      // TODO: Clear the cart after an order has been placed.
+      store.commit('clearOrder');
       router.push('/order-status/' + orderNumber);
     }
     catch(ex) {

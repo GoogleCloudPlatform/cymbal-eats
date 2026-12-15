@@ -57,6 +57,12 @@ export default store(function () {
       deleteItem(state, index) {
         state.orderItems.splice(index, 1);
       },
+      clearOrder(state) {
+        state.orderItems = [];
+      },
+      setOrderItems(state, items) {
+        state.orderItems = items;
+      },
       setOrder(state, {orderItems, status}) {
         state.orderItems = orderItems.splice(0);
         state.status = status;
@@ -105,7 +111,42 @@ export default store(function () {
       async loadOrders(context) {
         const token = await Firebase.getToken();
         const orders = await Server.getOrders(token);
-        context.commit('setOrders', orders);
+        context.commit('setOrders', Array.isArray(orders) ? orders : []);
+      },
+      async reorderItems(context, previousOrderItems) {
+        if (!Array.isArray(previousOrderItems) || previousOrderItems.length === 0) {
+          return { addedItems: [], unavailableItems: [] };
+        }
+
+        await context.dispatch('loadMenu');
+
+        const remainingInventory = {};
+        for (const item of context.state.menuItems) {
+          remainingInventory[String(item.id)] = typeof item.inventory === 'number' ? item.inventory : 0;
+        }
+
+        const addedItems = [];
+        const unavailableItems = [];
+
+        for (const prevItem of previousOrderItems) {
+          const itemKey = String(prevItem.id);
+          const currentDish = context.state.menuItems.find(m => String(m.id) === itemKey);
+          const requestedQty = Number(prevItem.quantity) > 0 ? Number(prevItem.quantity) : 1;
+
+          if (!currentDish || remainingInventory[itemKey] < requestedQty) {
+            unavailableItems.push(prevItem.itemName || `Item #${prevItem.id}`);
+            continue;
+          }
+
+          remainingInventory[itemKey] -= requestedQty;
+          addedItems.push({ ...currentDish, quantity: requestedQty });
+        }
+
+        if (addedItems.length > 0) {
+          context.commit('setOrderItems', addedItems);
+        }
+
+        return { addedItems, unavailableItems };
       }
     },
     // enable strict mode (adds overhead!)
